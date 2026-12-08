@@ -48,7 +48,8 @@ def load_names():
         raise NamesError(f"cannot read {NAMES_FILE}: {e}")
     if not isinstance(data, dict):
         raise NamesError(f"{NAMES_FILE} must contain a JSON object of BSSID -> name")
-    return {str(k).lower(): str(v) for k, v in data.items() if v}
+    # An empty name marks a BSSID the user chose to leave unnamed: it is never auto-named.
+    return {str(k).lower(): ("" if v is None else str(v)) for k, v in data.items()}
 
 
 def save_names(names):
@@ -294,7 +295,10 @@ class Monitor:
 # ---------------------------------------------------------------- helpers
 
 def is_sibling(a, b):
-    """Same device, other BSSID: MACs differ in at most one byte (ignoring the locally-administered bit)."""
+    """Same device, other BSSID. APs derive extra (virtual) BSSIDs from their base MAC by setting the
+    locally-administered bit and often changing more bits of the first byte (74:.. -> 7a/7e/82:..),
+    and per band by changing one other byte (..:c7:.. -> ..:c8:..). So: the first byte may differ
+    freely if either MAC is locally administered, and at most one of the other five bytes may differ."""
     if a == b:
         return False
     try:
@@ -302,9 +306,11 @@ def is_sibling(a, b):
         y = [int(p, 16) for p in b.split(":")]
     except ValueError:
         return False
-    x[0] &= ~0x02
-    y[0] &= ~0x02
-    return sum(1 for i in range(6) if x[i] != y[i]) <= 1
+    if len(x) != 6 or len(y) != 6:
+        return False
+    if x[0] != y[0] and not ((x[0] | y[0]) & 0x02):
+        return False
+    return sum(1 for i in range(1, 6) if x[i] != y[i]) <= 1
 
 
 def level_color(sig):
@@ -388,6 +394,23 @@ class UI:
 
     # ------------------------------------------------------------ data
 
+    def auto_name(self, aps):
+        """Give a newly seen, never-named BSSID the name of its named siblings, if they all agree."""
+        named = [(b, n) for b, n in self.names.items() if n]
+        adopted = []
+        for a in aps:
+            b = a["bssid"]
+            if b in self.names:
+                continue
+            found = {n for s, n in named if is_sibling(b, s)}
+            if len(found) == 1:
+                self.names[b] = found.pop()
+                adopted.append(self.names[b])
+        if adopted and self.save():
+            names = sorted(set(adopted))
+            self.say(f"auto-named {len(adopted)} new BSSID{'s' if len(adopted) != 1 else ''} "
+                     + ", ".join(f"“{n}”" for n in names))
+
     def sort_key(self, a):
         sig = a.get("signal")
         sig = -999 if sig is None else sig
@@ -400,8 +423,9 @@ class UI:
     def build_rows(self):
         aps, link, mode, note, last_scan, scanning = self.mon.snapshot()
         now = time.time()
+        self.auto_name(aps)
         for a in aps:
-            a["name"] = self.names.get(a["bssid"], "")
+            a["name"] = self.names.get(a["bssid"]) or ""
             a["age"] = max(now - a["seen"], 0)
             a["connected"] = bool(link and link["bssid"] == a["bssid"])
         self.aps = aps
@@ -661,6 +685,9 @@ class UI:
                 ticks = [v] * len(ticks)
             elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
                 result = [c["bssid"] for c, t in zip(cands, ticks) if t]
+                for c, t in zip(cands, ticks):
+                    if not t and not self.names.get(c["bssid"]):
+                        self.names[c["bssid"]] = ""   # unticked: keep it out of auto-naming
                 break
             elif ch in ("\x1b", "q"):
                 break
@@ -695,7 +722,7 @@ class UI:
             return
         if new == "":
             for b in members:
-                self.names.pop(b, None)
+                self.names[b] = ""
             if self.save():
                 self.say("name removed")
             return
@@ -722,7 +749,9 @@ class UI:
             targets = [m["bssid"] for m in obj["members"]]
         else:
             targets = [obj["bssid"]]
-        removed = [b for b in targets if self.names.pop(b, None) is not None]
+        removed = [b for b in targets if self.names.get(b)]
+        for b in targets:
+            self.names[b] = ""
         if removed and self.save():
             self.say(f"removed name from {len(removed)} BSSID{'s' if len(removed) != 1 else ''}")
 
@@ -779,7 +808,7 @@ def print_once(bsss, names, note):
     print(f"{'Name':<20} {'SSID':<24} {'BSSID':<17} {'Band':<8} {'Security':<8} {'dBm':>4}")
     for b in bsss:
         sig = "?" if b["signal"] is None else str(int(round(b["signal"])))
-        print(f"{fit(names.get(b['bssid'], '—'), 20)} {fit(b['ssid'] or '<hidden>', 24)} {b['bssid']:<17} "
+        print(f"{fit(names.get(b['bssid']) or '—', 20)} {fit(b['ssid'] or '<hidden>', 24)} {b['bssid']:<17} "
               f"{fmt_band(b):<8} {b['sec']:<8} {sig:>4}")
     if note:
         print(f"\nnote: {note}", file=sys.stderr)

@@ -7,7 +7,8 @@ points your own names. You see "Living room" and "Office" instead of having to m
   a signal history sparkline, and how long ago it was seen. The AP you are connected to is marked `*`, and its signal
   updates every second.
 - When you name a BSSID, wifiaps offers to give the same name to the other BSSIDs that look like the same device
-  (one AP usually broadcasts several, one per SSID and band).
+  (one AP usually broadcasts several, one per SSID and band). BSSIDs of a named AP that only show up later are
+  named automatically, unless you unticked them or removed their name (stored as `""` in `names.json`).
 - A grouped view shows one line per named AP, with its best signal, the SSIDs it serves and its bands.
 
 A single Python 3 file using only the standard library (`curses`). It needs `iw`.
