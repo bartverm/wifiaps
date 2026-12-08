@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""wifiaps: live WiFi access point monitor with your own names for APs.
+
+Shows every BSSID in range with its signal, like wavemon's scan view, but lets
+you give access points a name (n), so you can see which AP is which without
+matching MAC addresses by hand. Names live in ~/.config/wifiaps/names.json.
+"""
+import argparse
+import curses
+import json
+import locale
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "wifiaps")
+NAMES_FILE = os.path.join(CONFIG_DIR, "names.json")
+HISTORY = 60          # signal samples kept per BSSID
+STALE_AFTER = 30      # seconds unseen before a row is dimmed
+DROP_AFTER = 300      # seconds unseen before a row is removed
+SPARK = " ▁▂▃▄▅▆▇█"
+
+SUDOERS_HELP = """\
+Per-AP scanning needs root. Install a sudoers rule that allows only this scan:
+
+  echo "$USER ALL=(root) NOPASSWD: /usr/bin/iw dev wlan0 scan" | sudo tee /etc/sudoers.d/wifi-scan
+  sudo chmod 440 /etc/sudoers.d/wifi-scan && sudo visudo -cf /etc/sudoers.d/wifi-scan
+"""
+
+
+# ---------------------------------------------------------------- names file
+
+class NamesError(Exception):
+    pass
+
+
+def load_names():
+    try:
+        with open(NAMES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise NamesError(f"cannot read {NAMES_FILE}: {e}")
+    if not isinstance(data, dict):
+        raise NamesError(f"{NAMES_FILE} must contain a JSON object of BSSID -> name")
+    return {str(k).lower(): str(v) for k, v in data.items() if v}
+
+
+def save_names(names):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = NAMES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(names.items())), f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, NAMES_FILE)
+
+
+# ---------------------------------------------------------------- iw parsing
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def freq_to_channel(freq):
+    f = int(round(freq))
+    if f == 2484:
+        return "2.4", 14
+    if 2412 <= f <= 2472:
+        return "2.4", (f - 2407) // 5
+    if 5150 <= f <= 5895:
+        return "5", (f - 5000) // 5
+    if 5925 <= f <= 7125:
+        return "6", (f - 5950) // 5
+    return "?", 0
+
+
+def decode_ssid(s):
+    """iw prints non-printable SSID bytes as \\xNN; turn them back into text."""
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        if s.startswith("\\x", i) and re.fullmatch(r"[0-9a-fA-F]{2}", s[i + 2:i + 4]):
+            out.append(int(s[i + 2:i + 4], 16))
+            i += 4
+        else:
+            out += s[i].encode("utf-8")
+            i += 1
+    if not out.strip(b"\x00"):
+        return ""
+    return out.decode("utf-8", errors="replace")
+
+
+def security_label(b):
+    suites = b["suites"]
+    if b["rsn"]:
+        if "OWE" in suites:
+            return "OWE"
+        if "802.1X" in suites or "IEEE 802.1X" in suites:
+            return "WPA2-Ent"
+        if "SAE" in suites:
+            return "WPA2/3" if "PSK" in suites else "WPA3"
+        return "WPA2"
+    if b["wpa"]:
+        return "WPA"
+    return "WEP" if b["privacy"] else "Open"
+
+
+def parse_scan(text):
+    bsss = []
+    cur = None
+    section = ""
+    for line in text.splitlines():
+        m = re.match(r"^BSS ([0-9a-fA-F:]{17})", line)
+        if m:
+            cur = {"bssid": m[1].lower(), "ssid": "", "freq": 0.0, "signal": None, "last_ms": 0,
+                   "privacy": False, "rsn": False, "wpa": False, "suites": ""}
+            bsss.append(cur)
+            section = ""
+            continue
+        if cur is None:
+            continue
+        if line.startswith("\t") and not line.startswith("\t\t"):
+            top = line[1:]
+            key, _, val = top.partition(":")
+            section = key
+            val = val.strip()
+            if key == "SSID":
+                cur["ssid"] = decode_ssid(top[6:] if top.startswith("SSID: ") else "")
+            elif key == "freq":
+                try:
+                    cur["freq"] = float(val)
+                except ValueError:
+                    pass
+            elif key == "signal":
+                m2 = re.match(r"(-?\d+(?:\.\d+)?)", val)
+                if m2:
+                    cur["signal"] = float(m2[1])
+            elif key == "last seen":
+                m2 = re.match(r"(\d+) ms ago", val)
+                if m2:
+                    cur["last_ms"] = int(m2[1])
+            elif key == "capability":
+                cur["privacy"] = "Privacy" in val
+            elif key == "RSN":
+                cur["rsn"] = True
+            elif key == "WPA":
+                cur["wpa"] = True
+        elif section in ("RSN", "WPA") and "Authentication suites:" in line:
+            cur["suites"] += " " + line.split("Authentication suites:", 1)[1].strip()
+    for b in bsss:
+        b["band"], b["chan"] = freq_to_channel(b["freq"])
+        b["sec"] = security_label(b)
+    return bsss
+
+
+def parse_link(text):
+    m = re.search(r"Connected to ([0-9a-fA-F:]{17})", text)
+    if not m:
+        return None
+    link = {"bssid": m[1].lower(), "ssid": "", "signal": None, "freq": 0.0, "tx": ""}
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("SSID: "):
+            link["ssid"] = decode_ssid(s[6:])
+        elif s.startswith("signal:"):
+            m2 = re.search(r"(-?\d+)", s)
+            if m2:
+                link["signal"] = float(m2[1])
+        elif s.startswith("freq:"):
+            try:
+                link["freq"] = float(s.split(":", 1)[1])
+            except ValueError:
+                pass
+        elif s.startswith("tx bitrate:"):
+            link["tx"] = " ".join(s.split(":", 1)[1].split()[:2])
+    return link
+
+
+def detect_iface():
+    _, out, _ = run(["iw", "dev"])
+    m = re.findall(r"Interface (\S+)", out)
+    return m[0] if m else "wlan0"
+
+
+def scan(iface):
+    """Return (mode, bss list, note). mode is 'full' (root scan) or 'dump' (cache only)."""
+    err = ""
+    for attempt in range(2):
+        rc, out, err = run(["sudo", "-n", "/usr/bin/iw", "dev", iface, "scan"])
+        if rc == 0:
+            return "full", parse_scan(out), ""
+        if "busy" in err.lower() and attempt == 0:
+            time.sleep(1.5)
+            continue
+        break
+    lines = err.strip().splitlines()
+    note = lines[-1] if lines else "scan failed"
+    if "password" in err or "not allowed" in err:
+        note = "no sudo rule for iw scan (see wifiaps --help)"
+    elif "busy" in err.lower():
+        note = "device busy, showing cached results"
+    rc, out, _ = run(["iw", "dev", iface, "scan", "dump"])
+    return "dump", parse_scan(out) if rc == 0 else [], note
+
+
+# ---------------------------------------------------------------- monitor
+
+class Monitor:
+    def __init__(self, iface, interval):
+        self.iface = iface
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.aps = {}
+        self.link = None
+        self.mode = ""
+        self.note = "scanning…"
+        self.last_scan = 0.0
+        self.scanning = False
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+
+    def ingest(self, bsss, now):
+        with self.lock:
+            for b in bsss:
+                seen = now - b["last_ms"] / 1000.0
+                a = self.aps.get(b["bssid"])
+                if a is None:
+                    a = self.aps[b["bssid"]] = {"hist": deque(maxlen=HISTORY), "seen": 0.0}
+                a.update({k: b[k] for k in ("bssid", "ssid", "freq", "band", "chan", "sec")})
+                if seen <= a["seen"] + 0.5:
+                    continue      # no newer sighting than we already have
+                a["seen"] = seen
+                if b["signal"] is not None:
+                    a["signal"] = b["signal"]
+                    a["hist"].append(b["signal"])
+                    a["hist_t"] = now
+            for k in [k for k, a in self.aps.items() if now - a["seen"] > DROP_AFTER]:
+                del self.aps[k]
+
+    def scan_loop(self):
+        while not self.stop.is_set():
+            with self.lock:
+                self.scanning = True
+            mode, bsss, note = scan(self.iface)
+            now = time.time()
+            self.ingest(bsss, now)
+            with self.lock:
+                self.mode, self.note, self.last_scan, self.scanning = mode, note, now, False
+            self.wake.wait(self.interval)
+            self.wake.clear()
+
+    def link_loop(self):
+        while not self.stop.is_set():
+            _, out, _ = run(["iw", "dev", self.iface, "link"], timeout=5)
+            link = parse_link(out)
+            now = time.time()
+            with self.lock:
+                self.link = link
+                if link and link["signal"] is not None:
+                    # The cached scan entry of the associated AP can be minutes old,
+                    # so the link is the live source for it.
+                    a = self.aps.get(link["bssid"])
+                    if a is None:
+                        a = self.aps[link["bssid"]] = {"hist": deque(maxlen=HISTORY), "seen": 0.0,
+                                                       "sec": "", "hist_t": 0.0}
+                    band, chan = freq_to_channel(link["freq"]) if link["freq"] else ("?", 0)
+                    a.update({"bssid": link["bssid"], "ssid": link["ssid"] or a.get("ssid", ""),
+                              "freq": link["freq"], "band": band, "chan": chan,
+                              "signal": link["signal"], "seen": now})
+                    if now - a.get("hist_t", 0.0) >= self.interval:
+                        a["hist"].append(link["signal"])
+                        a["hist_t"] = now
+            self.stop.wait(1.0)
+
+    def start(self):
+        for target in (self.scan_loop, self.link_loop):
+            threading.Thread(target=target, daemon=True).start()
+
+    def snapshot(self):
+        with self.lock:
+            aps = [dict(a, hist=list(a["hist"])) for a in self.aps.values() if "bssid" in a]
+            return aps, dict(self.link) if self.link else None, self.mode, self.note, self.last_scan, self.scanning
+
+
+# ---------------------------------------------------------------- helpers
+
+def is_sibling(a, b):
+    """Same device, other BSSID: MACs differ in at most one byte (ignoring the locally-administered bit)."""
+    if a == b:
+        return False
+    try:
+        x = [int(p, 16) for p in a.split(":")]
+        y = [int(p, 16) for p in b.split(":")]
+    except ValueError:
+        return False
+    x[0] &= ~0x02
+    y[0] &= ~0x02
+    return sum(1 for i in range(6) if x[i] != y[i]) <= 1
+
+
+def level_color(sig):
+    if sig is None:
+        return 3
+    return 1 if sig > -60 else 2 if sig > -75 else 3
+
+
+def bar(sig, width):
+    if width <= 0:
+        return ""
+    frac = 0.0 if sig is None else min(max((sig + 100) / 70.0, 0.0), 1.0)
+    n = round(frac * width)
+    return "█" * n + "·" * (width - n)
+
+
+def spark(hist, width):
+    if width <= 0:
+        return ""
+    vals = hist[-width:]
+    s = "".join(SPARK[min(max(round((v + 95) / 65.0 * 8), 0), 8)] for v in vals)
+    return s.rjust(width)
+
+
+def fmt_age(age):
+    if age < 60:
+        return f"{int(age)}s"
+    if age < 3600:
+        return f"{int(age // 60)}m"
+    return f"{int(age // 3600)}h"
+
+
+def fmt_band(a):
+    return f"{a.get('band', '?')}G {a.get('chan', 0):>3}"
+
+
+def fit(s, w):
+    s = s or ""
+    if w <= 0:
+        return ""
+    return s[:w - 1] + "…" if len(s) > w else s.ljust(w)
+
+
+# ---------------------------------------------------------------- UI
+
+SORTS = ["signal", "name", "channel"]
+
+
+class UI:
+    def __init__(self, scr, mon, names):
+        self.scr = scr
+        self.mon = mon
+        self.names = names
+        self.sel = 0
+        self.sel_key = None
+        self.top = 0
+        self.group = False
+        self.sort = "signal"
+        self.filter = ""
+        self.expanded = set()
+        self.msg = ""
+        self.msg_t = 0.0
+        self.rows = []
+        self.aps = []
+        curses.curs_set(0)
+        scr.keypad(True)
+        scr.timeout(250)
+        self.color = curses.has_colors()
+        if self.color:
+            curses.start_color()
+            curses.use_default_colors()
+            for i, c in enumerate([curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED,
+                                   curses.COLOR_CYAN, curses.COLOR_MAGENTA], start=1):
+                curses.init_pair(i, c, -1)
+
+    def cp(self, n):
+        return curses.color_pair(n) if self.color else 0
+
+    def say(self, msg):
+        self.msg, self.msg_t = msg, time.time()
+
+    # ------------------------------------------------------------ data
+
+    def sort_key(self, a):
+        sig = a.get("signal")
+        sig = -999 if sig is None else sig
+        if self.sort == "name":
+            return (a["name"] == "", a["name"].lower(), -sig)
+        if self.sort == "channel":
+            return (a.get("band", "?"), a.get("chan", 0), -sig)
+        return (-sig, a["bssid"])
+
+    def build_rows(self):
+        aps, link, mode, note, last_scan, scanning = self.mon.snapshot()
+        now = time.time()
+        for a in aps:
+            a["name"] = self.names.get(a["bssid"], "")
+            a["age"] = max(now - a["seen"], 0)
+            a["connected"] = bool(link and link["bssid"] == a["bssid"])
+        self.aps = aps
+        if self.filter:
+            f = self.filter.lower()
+            aps = [a for a in aps if f in a["name"].lower() or f in a["ssid"].lower() or f in a["bssid"]]
+        aps.sort(key=self.sort_key)
+        rows = []
+        if not self.group:
+            rows = [("bss", a["bssid"], a) for a in aps]
+        else:
+            groups, order = {}, []
+            for a in aps:
+                k = a["name"] or a["bssid"]
+                if k not in groups:
+                    groups[k] = []
+                    order.append(k)
+                groups[k].append(a)
+            for k in order:
+                members = groups[k]
+                if len(members) == 1:
+                    rows.append(("bss", members[0]["bssid"], members[0]))
+                    continue
+                best = max(members, key=lambda m: -999 if m.get("signal") is None else m["signal"])
+                g = {"name": k, "members": members, "best": best,
+                     "connected": any(m["connected"] for m in members),
+                     "age": min(m["age"] for m in members)}
+                rows.append(("group", k, g))
+                if k in self.expanded:
+                    rows += [("child", m["bssid"], m) for m in members]
+        self.rows = rows
+        keys = [(r[0], r[1]) for r in rows]
+        if self.sel_key in keys:
+            self.sel = keys.index(self.sel_key)
+        self.sel = min(max(self.sel, 0), max(len(rows) - 1, 0))
+        self.sel_key = keys[self.sel] if rows else None
+        return link, mode, note, last_scan, scanning
+
+    # ------------------------------------------------------------ drawing
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if y >= h or x >= w:
+            return x
+        text = text[:max(w - x, 0)]
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass      # writing the bottom-right cell raises; harmless
+        return x + len(text)
+
+    def columns(self, w):
+        # (id, title, width); name and ssid share the leftover space
+        cols = [("mark", "", 1), ("name", "Name", 0), ("ssid", "SSID", 0), ("bssid", "BSSID", 17),
+                ("band", "Band", 8), ("sec", "Security", 8), ("dbm", " dBm", 4), ("bar", "Signal", 10),
+                ("spark", "History", 20), ("age", " Age", 4)]
+        for drop in ("spark", "sec", "bar", "band", "age"):
+            fixed = sum(c[2] for c in cols) + len(cols) - 1
+            if w - fixed >= 30:
+                break
+            cols = [c for c in cols if c[0] != drop]
+        fixed = sum(c[2] for c in cols) + len(cols) - 1
+        left = max(w - fixed, 16)
+        name_w = max(left * 45 // 100, 8)
+        widths = {"name": name_w, "ssid": left - name_w}
+        return [(c[0], c[1], widths.get(c[0], c[2])) for c in cols]
+
+    def row_cells(self, kind, obj):
+        if kind == "group":
+            b = obj["best"]
+            ms = obj["members"]
+            arrow = "▾" if obj["name"] in self.expanded else "▸"
+            ssids = sorted({m["ssid"] or "<hidden>" for m in ms})
+            bands = sorted({m.get("band", "?") for m in ms})
+            return {"mark": "*" if obj["connected"] else " ",
+                    "name": f"{arrow} {obj['name']} ({len(ms)})", "ssid": ", ".join(ssids),
+                    "bssid": f"{len(ms)} BSSIDs", "band": "/".join(bands) + "G", "sec": b.get("sec", ""),
+                    "sig": b.get("signal"), "hist": b["hist"], "age": obj["age"]}
+        a = obj
+        name = a["name"] or "—"
+        if kind == "child":
+            name = "  └ " + (a["ssid"] or "<hidden>")
+        return {"mark": "*" if a["connected"] else " ", "name": name, "ssid": a["ssid"] or "<hidden>",
+                "bssid": a["bssid"], "band": fmt_band(a), "sec": a.get("sec", ""),
+                "sig": a.get("signal"), "hist": a["hist"], "age": a["age"]}
+
+    def draw_row(self, y, cols, cells, selected):
+        base = curses.A_REVERSE if selected else 0
+        if cells["age"] > STALE_AFTER:
+            base |= curses.A_DIM
+        if cells["mark"] == "*":
+            base |= curses.A_BOLD
+        x = 0
+        sig = cells["sig"]
+        for cid, _, cw in cols:
+            attr = base
+            if cid == "mark":
+                text = cells["mark"]
+            elif cid == "name":
+                text = fit(cells["name"], cw)
+                if cells["name"] != "—" and not cells["name"].startswith("  └"):
+                    attr |= self.cp(5)
+            elif cid == "dbm":
+                text = ("  ? " if sig is None else f"{int(round(sig)):4d}")
+                attr |= self.cp(level_color(sig))
+            elif cid == "bar":
+                text = bar(sig, cw)
+                attr |= self.cp(level_color(sig))
+            elif cid == "spark":
+                text = spark(cells["hist"], cw)
+                attr |= self.cp(4)
+            elif cid == "age":
+                text = fmt_age(cells["age"]).rjust(cw)
+            else:
+                text = fit(cells[cid], cw)
+            x = self.put(y, x, text, attr)
+            x = self.put(y, x, " ", base)
+        h, w = self.scr.getmaxyx()
+        if selected and x < w:
+            self.put(y, x, " " * (w - x), base)
+
+    def draw(self):
+        link, mode, note, last_scan, scanning = self.build_rows()
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        # header line 1: connection
+        x = self.put(0, 0, f" wifiaps  {self.mon.iface}  ", curses.A_BOLD | self.cp(4))
+        if link:
+            name = self.names.get(link["bssid"])
+            x = self.put(0, x, "connected to ")
+            x = self.put(0, x, link["ssid"] or "<hidden>", curses.A_BOLD)
+            x = self.put(0, x, " via ")
+            x = self.put(0, x, name or link["bssid"], curses.A_BOLD | (self.cp(5) if name else 0))
+            sig = link["signal"]
+            x = self.put(0, x, "  ")
+            x = self.put(0, x, f"{'?' if sig is None else int(sig)} dBm ", self.cp(level_color(sig)) | curses.A_BOLD)
+            x = self.put(0, x, bar(sig, 12), self.cp(level_color(sig)))
+            band, chan = freq_to_channel(link["freq"]) if link["freq"] else ("?", 0)
+            x = self.put(0, x, f"  {band}G ch {chan}")
+            if link["tx"]:
+                self.put(0, x, f"  tx {link['tx']}")
+        else:
+            self.put(0, x, "not connected", curses.A_DIM)
+        # header line 2: scan state
+        if not last_scan:
+            state = "scanning…"
+        else:
+            state = f"{len(self.aps)} BSSIDs, scan {fmt_age(time.time() - last_scan)} ago" + (" (scanning…)" if scanning else "")
+        x = self.put(1, 0, f" {state}  │ view: {'grouped' if self.group else 'list'}  │ sort: {self.sort}")
+        if self.filter:
+            x = self.put(1, x, f"  │ filter: {self.filter}", self.cp(2))
+        if mode == "dump" and note:
+            self.put(1, x, f"  │ cached only: {note}", self.cp(3) | curses.A_BOLD)
+        # column titles
+        cols = self.columns(w)
+        x = 0
+        for cid, title, cw in cols:
+            x = self.put(2, x, fit(title, cw) if cid != "dbm" else title.rjust(cw), curses.A_BOLD | curses.A_UNDERLINE)
+            x = self.put(2, x, " ", curses.A_UNDERLINE)
+        # rows
+        body = max(h - 4, 1)
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + body:
+            self.top = self.sel - body + 1
+        self.top = min(self.top, max(len(self.rows) - body, 0))
+        for i, (kind, _, obj) in enumerate(self.rows[self.top:self.top + body]):
+            self.draw_row(3 + i, cols, self.row_cells(kind, obj), self.top + i == self.sel)
+        if not self.rows:
+            self.put(4, 2, "No access points yet…" if not self.filter else "Nothing matches the filter.", curses.A_DIM)
+        # footer
+        if self.msg and time.time() - self.msg_t < 4:
+            self.put(h - 1, 0, " " + self.msg, curses.A_BOLD | self.cp(2))
+        else:
+            self.put(h - 1, 0, " ↑↓ select  n name  d unname  g group  ⏎ expand  s sort  f filter  r rescan  q quit",
+                     curses.A_DIM)
+        scr.refresh()
+
+    # ------------------------------------------------------------ input
+
+    def prompt(self, label, initial=""):
+        buf = list(initial)
+        curses.curs_set(1)
+        self.scr.timeout(-1)
+        result = None
+        while True:
+            h, w = self.scr.getmaxyx()
+            text = label + "".join(buf)
+            shown = text[-(w - 2):] if len(text) > w - 2 else text
+            self.scr.move(h - 1, 0)
+            self.scr.clrtoeol()
+            self.put(h - 1, 0, " " + shown, curses.A_BOLD)
+            self.scr.move(h - 1, min(len(shown) + 1, w - 1))
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("\n", "\r") or ch == curses.KEY_ENTER:
+                result = "".join(buf).strip()
+                break
+            if ch == "\x1b":
+                break
+            if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                if buf:
+                    buf.pop()
+            elif ch == "\x15":
+                buf.clear()
+            elif isinstance(ch, str) and ch.isprintable():
+                buf.append(ch)
+        curses.curs_set(0)
+        self.scr.timeout(250)
+        return result
+
+    def pick_siblings(self, name, cands):
+        ticks = [self.names.get(c["bssid"], name) == name for c in cands]
+        idx = 0
+        self.scr.timeout(-1)
+        result = []
+        while True:
+            h, w = self.scr.getmaxyx()
+            bw = min(w - 4, 78)
+            bh = min(len(cands) + 5, h - 2)
+            win = curses.newwin(bh, bw, max((h - bh) // 2, 0), max((w - bw) // 2, 0))
+            win.erase()
+            win.box()
+            title = f" Same device? Also name these “{name}” "
+            try:
+                win.addstr(0, 2, title[:bw - 4], curses.A_BOLD)
+                visible = bh - 4
+                start = max(0, idx - visible + 1)
+                for i, c in enumerate(cands[start:start + visible]):
+                    j = start + i
+                    cur = self.names.get(c["bssid"])
+                    sig = c.get("signal")
+                    line = (f"[{'x' if ticks[j] else ' '}] {c['bssid']}  {fit(c['ssid'] or '<hidden>', 18)} "
+                            f"{fmt_band(c)}  {'?' if sig is None else int(sig):>4}"
+                            + (f"  (now: {cur})" if cur else ""))
+                    win.addstr(1 + i, 2, line[:bw - 4], curses.A_REVERSE if j == idx else 0)
+                win.addstr(bh - 2, 2, "space toggle  a all/none  ⏎ apply  esc skip"[:bw - 4], curses.A_DIM)
+            except curses.error:
+                pass
+            win.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            if ch in (curses.KEY_UP, "k"):
+                idx = max(idx - 1, 0)
+            elif ch in (curses.KEY_DOWN, "j"):
+                idx = min(idx + 1, len(cands) - 1)
+            elif ch == " ":
+                ticks[idx] = not ticks[idx]
+            elif ch == "a":
+                v = not all(ticks)
+                ticks = [v] * len(ticks)
+            elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
+                result = [c["bssid"] for c, t in zip(cands, ticks) if t]
+                break
+            elif ch in ("\x1b", "q"):
+                break
+        self.scr.timeout(250)
+        self.scr.touchwin()
+        return result
+
+    def save(self):
+        try:
+            save_names(self.names)
+            return True
+        except OSError as e:
+            self.say(f"could not save names: {e}")
+            return False
+
+    def current(self):
+        return self.rows[self.sel] if self.rows else None
+
+    def act_name(self):
+        row = self.current()
+        if not row:
+            return
+        kind, _, obj = row
+        if kind == "group":
+            members = [m["bssid"] for m in obj["members"]]
+            new = self.prompt(f"Rename “{obj['name']}” ({len(members)} BSSIDs) to: ", obj["name"])
+        else:
+            members = [obj["bssid"]]
+            new = self.prompt(f"Name for {obj['bssid']} ({obj['ssid'] or '<hidden>'}): ",
+                              self.names.get(obj["bssid"], ""))
+        if new is None:
+            return
+        if new == "":
+            for b in members:
+                self.names.pop(b, None)
+            if self.save():
+                self.say("name removed")
+            return
+        targets = list(members)
+        if kind != "group":
+            cands = [a for a in self.aps if is_sibling(obj["bssid"], a["bssid"])]
+            cands.sort(key=lambda a: a["bssid"])
+            if cands:
+                targets += self.pick_siblings(new, cands)
+        for b in targets:
+            self.names[b] = new
+        if self.save():
+            self.say(f"named {len(targets)} BSSID{'s' if len(targets) != 1 else ''} “{new}”")
+
+    def act_unname(self):
+        row = self.current()
+        if not row:
+            return
+        kind, _, obj = row
+        if kind == "group":
+            ans = self.prompt(f"Remove name “{obj['name']}” from {len(obj['members'])} BSSIDs? [y/N] ")
+            if (ans or "").lower() not in ("y", "yes"):
+                return
+            targets = [m["bssid"] for m in obj["members"]]
+        else:
+            targets = [obj["bssid"]]
+        removed = [b for b in targets if self.names.pop(b, None) is not None]
+        if removed and self.save():
+            self.say(f"removed name from {len(removed)} BSSID{'s' if len(removed) != 1 else ''}")
+
+    def loop(self):
+        while True:
+            self.draw()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            n = len(self.rows)
+            if ch in ("q", "Q"):
+                return
+            if ch in (curses.KEY_UP, "k"):
+                self.sel = max(self.sel - 1, 0)
+            elif ch in (curses.KEY_DOWN, "j"):
+                self.sel = min(self.sel + 1, max(n - 1, 0))
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(self.sel - (self.scr.getmaxyx()[0] - 5), 0)
+            elif ch == curses.KEY_NPAGE:
+                self.sel = min(self.sel + (self.scr.getmaxyx()[0] - 5), max(n - 1, 0))
+            elif ch == curses.KEY_HOME:
+                self.sel = 0
+            elif ch == "n":
+                self.act_name()
+            elif ch == "d":
+                self.act_unname()
+            elif ch == "g":
+                self.group = not self.group
+            elif ch in ("\n", "\r", " ", curses.KEY_ENTER):
+                row = self.current()
+                if row and row[0] == "group":
+                    self.expanded ^= {row[1]}
+            elif ch == "s":
+                self.sort = SORTS[(SORTS.index(self.sort) + 1) % len(SORTS)]
+            elif ch == "f":
+                f = self.prompt("Filter (name, SSID or BSSID; empty clears): ", self.filter)
+                if f is not None:
+                    self.filter = f
+            elif ch == "r":
+                self.mon.wake.set()
+                self.say("rescanning…")
+            else:
+                continue
+            if self.rows:
+                self.sel = min(self.sel, len(self.rows) - 1)
+                self.sel_key = (self.rows[self.sel][0], self.rows[self.sel][1])
+
+
+# ---------------------------------------------------------------- once mode
+
+def print_once(bsss, names, note):
+    bsss = sorted(bsss, key=lambda b: -(b["signal"] if b["signal"] is not None else -999))
+    print(f"{'Name':<20} {'SSID':<24} {'BSSID':<17} {'Band':<8} {'Security':<8} {'dBm':>4}")
+    for b in bsss:
+        sig = "?" if b["signal"] is None else str(int(round(b["signal"])))
+        print(f"{fit(names.get(b['bssid'], '—'), 20)} {fit(b['ssid'] or '<hidden>', 24)} {b['bssid']:<17} "
+              f"{fmt_band(b):<8} {b['sec']:<8} {sig:>4}")
+    if note:
+        print(f"\nnote: {note}", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, epilog=SUDOERS_HELP,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-i", "--iface", help="wireless interface (default: first one iw reports)")
+    ap.add_argument("--interval", type=float, default=8.0, help="seconds between scans (default 8)")
+    ap.add_argument("--once", action="store_true", help="scan once, print a table and exit")
+    ap.add_argument("--from-file", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    try:
+        names = load_names()
+    except NamesError as e:
+        sys.exit(f"wifiaps: {e}")
+    iface = args.iface or detect_iface()
+
+    if args.once or args.from_file:
+        if args.from_file:
+            with open(args.from_file, encoding="utf-8", errors="replace") as f:
+                bsss, note = parse_scan(f.read()), ""
+        else:
+            _, bsss, note = scan(iface)
+        print_once(bsss, names, note)
+        return
+
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    mon = Monitor(iface, max(args.interval, 2.0))
+    mon.start()
+    try:
+        curses.wrapper(lambda scr: UI(scr, mon, names).loop())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mon.stop.set()
+        mon.wake.set()
+
+
+if __name__ == "__main__":
+    main()
