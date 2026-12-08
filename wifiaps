@@ -48,8 +48,7 @@ def load_names():
         raise NamesError(f"cannot read {NAMES_FILE}: {e}")
     if not isinstance(data, dict):
         raise NamesError(f"{NAMES_FILE} must contain a JSON object of BSSID -> name")
-    # An empty name marks a BSSID the user chose to leave unnamed: it is never auto-named.
-    return {str(k).lower(): ("" if v is None else str(v)) for k, v in data.items()}
+    return {str(k).lower(): str(v) for k, v in data.items() if v}
 
 
 def save_names(names):
@@ -395,23 +394,6 @@ class UI:
 
     # ------------------------------------------------------------ data
 
-    def auto_name(self, aps):
-        """Give a newly seen, never-named BSSID the name of its named siblings, if they all agree."""
-        named = [(b, n) for b, n in self.names.items() if n]
-        adopted = []
-        for a in aps:
-            b = a["bssid"]
-            if b in self.names:
-                continue
-            found = {n for s, n in named if is_sibling(b, s)}
-            if len(found) == 1:
-                self.names[b] = found.pop()
-                adopted.append(self.names[b])
-        if adopted and self.save():
-            names = sorted(set(adopted))
-            self.say(f"auto-named {len(adopted)} new BSSID{'s' if len(adopted) != 1 else ''} "
-                     + ", ".join(f"“{n}”" for n in names))
-
     def sort_key(self, a):
         sig = a.get("signal")
         sig = -999 if sig is None else sig
@@ -424,7 +406,6 @@ class UI:
     def build_rows(self):
         aps, link, mode, note, last_scan, scanning = self.mon.snapshot()
         now = time.time()
-        self.auto_name(aps)
         for a in aps:
             a["name"] = self.names.get(a["bssid"]) or ""
             a["age"] = max(now - a["seen"], 0)
@@ -686,9 +667,6 @@ class UI:
                 ticks = [v] * len(ticks)
             elif ch in ("\n", "\r") or ch == curses.KEY_ENTER:
                 result = [c["bssid"] for c, t in zip(cands, ticks) if t]
-                for c, t in zip(cands, ticks):
-                    if not t and not self.names.get(c["bssid"]):
-                        self.names[c["bssid"]] = ""   # unticked: keep it out of auto-naming
                 break
             elif ch in ("\x1b", "q"):
                 break
@@ -723,7 +701,7 @@ class UI:
             return
         if new == "":
             for b in members:
-                self.names[b] = ""
+                self.names.pop(b, None)
             if self.save():
                 self.say("name removed")
             return
@@ -750,9 +728,7 @@ class UI:
             targets = [m["bssid"] for m in obj["members"]]
         else:
             targets = [obj["bssid"]]
-        removed = [b for b in targets if self.names.get(b)]
-        for b in targets:
-            self.names[b] = ""
+        removed = [b for b in targets if self.names.pop(b, None) is not None]
         if removed and self.save():
             self.say(f"removed name from {len(removed)} BSSID{'s' if len(removed) != 1 else ''}")
 
