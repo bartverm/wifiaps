@@ -38,6 +38,7 @@ and iwd reports signal per network, not per BSSID.
 ```sh
 wifiaps                 # the live view
 wifiaps --interval 15   # seconds between scans (default 8; every scan briefly leaves your channel)
+wifiaps --keep 120      # seconds an AP stays listed after it was last seen (default 60)
 wifiaps -i wlp2s0       # another interface (default: the first one `iw dev` lists)
 wifiaps --once          # scan once, print a table and exit
 ```

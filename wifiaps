@@ -21,7 +21,7 @@ CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduse
 NAMES_FILE = os.path.join(CONFIG_DIR, "names.json")
 HISTORY = 60          # signal samples kept per BSSID
 STALE_AFTER = 30      # seconds unseen before a row is dimmed
-DROP_AFTER = 300      # seconds unseen before a row is removed
+KEEP_DEFAULT = 60     # seconds unseen before a row is removed
 SPARK = " ▁▂▃▄▅▆▇█"
 
 SUDOERS_HELP = """\
@@ -216,9 +216,10 @@ def scan(iface):
 # ---------------------------------------------------------------- monitor
 
 class Monitor:
-    def __init__(self, iface, interval):
+    def __init__(self, iface, interval, keep=KEEP_DEFAULT):
         self.iface = iface
         self.interval = interval
+        self.keep = keep
         self.lock = threading.Lock()
         self.aps = {}
         self.link = None
@@ -244,7 +245,7 @@ class Monitor:
                     a["signal"] = b["signal"]
                     a["hist"].append(b["signal"])
                     a["hist_t"] = now
-            for k in [k for k, a in self.aps.items() if now - a["seen"] > DROP_AFTER]:
+            for k in [k for k, a in self.aps.items() if now - a["seen"] > self.keep]:
                 del self.aps[k]
 
     def scan_loop(self):
@@ -819,6 +820,8 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-i", "--iface", help="wireless interface (default: first one iw reports)")
     ap.add_argument("--interval", type=float, default=8.0, help="seconds between scans (default 8)")
+    ap.add_argument("--keep", type=float, default=KEEP_DEFAULT,
+                    help=f"seconds an AP stays listed after it was last seen (default {KEEP_DEFAULT})")
     ap.add_argument("--once", action="store_true", help="scan once, print a table and exit")
     ap.add_argument("--from-file", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -840,7 +843,8 @@ def main():
 
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")
-    mon = Monitor(iface, max(args.interval, 2.0))
+    interval = max(args.interval, 2.0)
+    mon = Monitor(iface, interval, max(args.keep, interval))
     mon.start()
     try:
         curses.wrapper(lambda scr: UI(scr, mon, names).loop())
