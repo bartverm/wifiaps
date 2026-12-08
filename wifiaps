@@ -589,24 +589,52 @@ class UI:
 
     # ------------------------------------------------------------ input
 
-    def prompt(self, label, initial=""):
+    def prompt(self, label, initial="", choices=()):
+        """Read a line at the bottom. With choices, the first one starting with the typed text is shown
+        dimmed after it; Tab or → takes it, and further Tabs cycle through the other matches."""
         buf = list(initial)
+        choices = sorted(set(choices), key=str.lower)
+        cycle = None      # (matches, index) while Tab is cycling
         curses.curs_set(1)
         self.scr.timeout(-1)
         result = None
         while True:
             h, w = self.scr.getmaxyx()
-            text = label + "".join(buf)
+            typed = "".join(buf)
+            matches = [c for c in choices if c.lower().startswith(typed.lower()) and c != typed] if typed else []
+            if cycle:
+                hint = f"  (Tab {cycle[1] + 1}/{len(cycle[0])})"
+            elif matches:
+                hint = matches[0][len(typed):] + ("  (Tab)" if len(matches) == 1 else f"  (Tab: {len(matches)})")
+            elif not typed and choices:
+                hint = "  (Tab: existing names)"
+            else:
+                hint = ""
+            text = label + typed
             shown = text[-(w - 2):] if len(text) > w - 2 else text
             self.scr.move(h - 1, 0)
             self.scr.clrtoeol()
             self.put(h - 1, 0, " " + shown, curses.A_BOLD)
+            if hint and len(shown) + 1 < w - 1:
+                self.put(h - 1, len(shown) + 1, hint[:w - 2 - len(shown)], curses.A_DIM)
             self.scr.move(h - 1, min(len(shown) + 1, w - 1))
             self.scr.refresh()
             try:
                 ch = self.scr.get_wch()
             except curses.error:
                 continue
+            if choices and (ch == "\t" or (ch == curses.KEY_RIGHT and matches and not cycle)):
+                if cycle and ch == "\t":
+                    cycle = (cycle[0], (cycle[1] + 1) % len(cycle[0]))
+                else:
+                    opts = matches or ([] if typed else choices)
+                    cycle = (opts, 0) if opts else None
+                if cycle:
+                    buf = list(cycle[0][cycle[1]])
+                if ch == curses.KEY_RIGHT:
+                    cycle = None
+                continue
+            cycle = None
             if ch in ("\n", "\r") or ch == curses.KEY_ENTER:
                 result = "".join(buf).strip()
                 break
@@ -692,11 +720,12 @@ class UI:
         kind, _, obj = row
         if kind == "group":
             members = [m["bssid"] for m in obj["members"]]
-            new = self.prompt(f"Rename “{obj['name']}” ({len(members)} BSSIDs) to: ", obj["name"])
+            new = self.prompt(f"Rename “{obj['name']}” ({len(members)} BSSIDs) to: ", obj["name"],
+                              self.names.values())
         else:
             members = [obj["bssid"]]
             new = self.prompt(f"Name for {obj['bssid']} ({obj['ssid'] or '<hidden>'}): ",
-                              self.names.get(obj["bssid"], ""))
+                              self.names.get(obj["bssid"], ""), self.names.values())
         if new is None:
             return
         if new == "":
