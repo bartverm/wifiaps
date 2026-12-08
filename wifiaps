@@ -707,7 +707,8 @@ class UI:
             return
         targets = list(members)
         if kind != "group":
-            cands = [a for a in self.aps if is_sibling(obj["bssid"], a["bssid"])]
+            cands = [a for a in self.aps
+                     if is_sibling(obj["bssid"], a["bssid"]) and self.names.get(a["bssid"]) != new]
             cands.sort(key=lambda a: a["bssid"])
             if cands:
                 targets += self.pick_siblings(new, cands)
