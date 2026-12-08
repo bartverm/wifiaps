@@ -46,6 +46,7 @@ wifiaps --once          # scan once, print a table and exit
 |-----|--------|
 | `↑` `↓` / `j` `k`, PgUp/PgDn | select |
 | `n` | name (or rename) the selected AP; on a group, rename the group |
+| Tab / `→` | in the name prompt: take the suggested existing name; Tab again cycles through the matches |
 | `d` | remove the name |
 | `g` | toggle the grouped view |
 | Enter / Space | expand or collapse a group |

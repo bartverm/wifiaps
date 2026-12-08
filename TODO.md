@@ -4,7 +4,6 @@ Open work for wifiaps. Start a session with "do the next item from TODO.md".
 Move an item to Done (with the commit hash) when it is committed.
 
 ## Next
-- [ ] README: mention name suggestions in the keys table (Tab / → in the name prompt).
 
 ## Ideas
 
@@ -14,3 +13,4 @@ Move an item to Done (with the commit hash) when it is committed.
 - [x] Remove automatic naming of late-appearing BSSIDs (2c07aa4)
 - [x] Don't offer siblings that already have the new name (d13b070)
 - [x] Suggest existing names when naming an AP (5e0aa4d)
+- [x] README: name suggestions in the keys table
