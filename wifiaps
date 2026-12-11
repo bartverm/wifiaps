@@ -23,6 +23,7 @@ HISTORY = 60          # signal samples kept per BSSID
 STALE_AFTER = 30      # seconds unseen before a row is dimmed
 KEEP_DEFAULT = 60     # seconds unseen before a row is removed
 SPARK = " ▁▂▃▄▅▆▇█"
+OUI_FILES = ["/usr/share/hwdata/oui.txt", "/usr/share/ieee-data/oui.txt", "/usr/share/misc/oui.txt"]
 
 SUDOERS_HELP = """\
 Per-AP scanning needs root. Install a sudoers rule that allows only this scan:
@@ -212,6 +213,59 @@ def scan(iface):
     return "dump", parse_scan(out) if rc == 0 else [], note
 
 
+# ---------------------------------------------------------------- vendors
+
+_LEGAL = re.compile(r"[\s,.]*\b(inc|incorporated|ltd|limited|llc|gmbh|co|corp|corporation|company|ag|sa|bv|"
+                    r"oy|ab|pte|plc|technologies|technology)\b\.?$", re.I)
+_oui = None
+
+
+def short_vendor(name):
+    """'TP-LINK TECHNOLOGIES CO.,LTD.' -> 'TP-LINK', 'Ubiquiti Inc' -> 'Ubiquiti'."""
+    while True:
+        s = _LEGAL.sub("", name).rstrip(" ,.")
+        if s == name or not s:
+            return name
+        name = s
+
+
+def load_oui():
+    """OUI -> vendor from the IEEE list a distro package installs (hwdata, ieee-data); {} if there is none."""
+    global _oui
+    if _oui is None:
+        _oui = {}
+        for path in OUI_FILES:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        m = re.match(r"\s*([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})\s+\(hex\)\s+(.*\S)", line)
+                        if m:
+                            _oui[f"{m[1]}:{m[2]}:{m[3]}".lower()] = short_vendor(m[4].strip())
+            except OSError:
+                continue
+            break
+    return _oui
+
+
+def is_local(mac):
+    try:
+        return bool(int(mac[:2], 16) & 0x02)
+    except ValueError:
+        return False
+
+
+def vendor(mac, known=()):
+    """Vendor of a MAC. A locally administered MAC has no registered OUI; APs derive those from their own
+    MAC, so take the vendor of a universal sibling among the known BSSIDs, if there is one."""
+    oui = load_oui()
+    if not is_local(mac):
+        return oui.get(mac[:8], "")
+    for k in known:
+        if not is_local(k) and is_sibling(mac, k) and k[:8] in oui:
+            return oui[k[:8]]
+    return ""
+
+
 # ---------------------------------------------------------------- monitor
 
 class Monitor:
@@ -375,6 +429,8 @@ class UI:
         self.msg_t = 0.0
         self.rows = []
         self.aps = []
+        self.known = set()      # every BSSID seen or named, to find universal siblings for vendors
+        self.vendors = {}
         curses.curs_set(0)
         scr.keypad(True)
         scr.timeout(250)
@@ -406,14 +462,21 @@ class UI:
     def build_rows(self):
         aps, link, mode, note, last_scan, scanning = self.mon.snapshot()
         now = time.time()
+        known = self.known | set(self.names) | {a["bssid"] for a in aps}
+        if known != self.known:
+            self.known = known
+            self.vendors = {}
         for a in aps:
+            if a["bssid"] not in self.vendors:
+                self.vendors[a["bssid"]] = vendor(a["bssid"], self.known)
+            a["vendor"] = self.vendors[a["bssid"]]
             a["name"] = self.names.get(a["bssid"]) or ""
             a["age"] = max(now - a["seen"], 0)
             a["connected"] = bool(link and link["bssid"] == a["bssid"])
         self.aps = aps
         if self.filter:
             f = self.filter.lower()
-            aps = [a for a in aps if f in a["name"].lower() or f in a["ssid"].lower() or f in a["bssid"]]
+            aps = [a for a in aps if any(f in a[k].lower() for k in ("name", "ssid", "bssid", "vendor"))]
         aps.sort(key=self.sort_key)
         rows = []
         if not self.group:
@@ -462,9 +525,9 @@ class UI:
     def columns(self, w):
         # (id, title, width); name and ssid share the leftover space
         cols = [("mark", "", 1), ("name", "Name", 0), ("ssid", "SSID", 0), ("bssid", "BSSID", 17),
-                ("band", "Band", 8), ("sec", "Security", 8), ("dbm", " dBm", 4), ("bar", "Signal", 10),
+                ("vendor", "Vendor", 12), ("band", "Band", 8), ("sec", "Security", 8), ("dbm", " dBm", 4), ("bar", "Signal", 10),
                 ("spark", "History", 20), ("age", " Age", 4)]
-        for drop in ("spark", "sec", "bar", "band", "age"):
+        for drop in ("vendor", "spark", "sec", "bar", "band", "age"):
             fixed = sum(c[2] for c in cols) + len(cols) - 1
             if w - fixed >= 30:
                 break
@@ -484,14 +547,15 @@ class UI:
             bands = sorted({m.get("band", "?") for m in ms})
             return {"mark": "*" if obj["connected"] else " ",
                     "name": f"{arrow} {obj['name']} ({len(ms)})", "ssid": ", ".join(ssids),
-                    "bssid": f"{len(ms)} BSSIDs", "band": "/".join(bands) + "G", "sec": b.get("sec", ""),
+                    "bssid": f"{len(ms)} BSSIDs", "band": "/".join(bands) + "G",
+                    "vendor": ", ".join(sorted({m["vendor"] for m in ms if m["vendor"]})) or "—", "sec": b.get("sec", ""),
                     "sig": b.get("signal"), "hist": b["hist"], "age": obj["age"]}
         a = obj
         name = a["name"] or "—"
         if kind == "child":
             name = "  └ " + (a["ssid"] or "<hidden>")
         return {"mark": "*" if a["connected"] else " ", "name": name, "ssid": a["ssid"] or "<hidden>",
-                "bssid": a["bssid"], "band": fmt_band(a), "sec": a.get("sec", ""),
+                "bssid": a["bssid"], "vendor": a["vendor"] or "—", "band": fmt_band(a), "sec": a.get("sec", ""),
                 "sig": a.get("signal"), "hist": a["hist"], "age": a["age"]}
 
     def draw_row(self, y, cols, cells, selected):
@@ -795,7 +859,7 @@ class UI:
             elif ch == "s":
                 self.sort = SORTS[(SORTS.index(self.sort) + 1) % len(SORTS)]
             elif ch == "f":
-                f = self.prompt("Filter (name, SSID or BSSID; empty clears): ", self.filter)
+                f = self.prompt("Filter (name, SSID, BSSID or vendor; empty clears): ", self.filter)
                 if f is not None:
                     self.filter = f
             elif ch == "r":
@@ -812,11 +876,12 @@ class UI:
 
 def print_once(bsss, names, note):
     bsss = sorted(bsss, key=lambda b: -(b["signal"] if b["signal"] is not None else -999))
-    print(f"{'Name':<20} {'SSID':<24} {'BSSID':<17} {'Band':<8} {'Security':<8} {'dBm':>4}")
+    known = set(names) | {b["bssid"] for b in bsss}
+    print(f"{'Name':<20} {'SSID':<24} {'BSSID':<17} {'Vendor':<12} {'Band':<8} {'Security':<8} {'dBm':>4}")
     for b in bsss:
         sig = "?" if b["signal"] is None else str(int(round(b["signal"])))
         print(f"{fit(names.get(b['bssid']) or '—', 20)} {fit(b['ssid'] or '<hidden>', 24)} {b['bssid']:<17} "
-              f"{fmt_band(b):<8} {b['sec']:<8} {sig:>4}")
+              f"{fit(vendor(b['bssid'], known) or '—', 12)} {fmt_band(b):<8} {b['sec']:<8} {sig:>4}")
     if note:
         print(f"\nnote: {note}", file=sys.stderr)
 

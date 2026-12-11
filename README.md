@@ -3,7 +3,7 @@
 A live WiFi access point monitor for the Linux terminal, like wavemon's scan view, where you can give access
 points your own names. You see "Living room" and "Office" instead of having to match MAC addresses by hand.
 
-- One row per BSSID: your name, SSID, BSSID, band and channel, security, signal in dBm with a coloured bar,
+- One row per BSSID: your name, SSID, BSSID, vendor, band and channel, security, signal in dBm with a coloured bar,
   a signal history sparkline, and how long ago it was seen. The AP you are connected to is marked `*`, and its signal
   updates every second.
 - When you name a BSSID, wifiaps offers to give the same name to the other BSSIDs that look like the same device
@@ -11,6 +11,11 @@ points your own names. You see "Living room" and "Office" instead of having to m
 - A grouped view shows one line per named AP, with its best signal, the SSIDs it serves and its bands.
 
 A single Python 3 file using only the standard library (`curses`). It needs `iw`.
+
+The vendor comes from the IEEE OUI list in `/usr/share/hwdata/oui.txt` (package `hwdata`) or
+`/usr/share/ieee-data/oui.txt` (`ieee-data` on Debian/Ubuntu); without either, the column shows `—`. Most extra
+BSSIDs of an AP are locally administered MACs, which have no registered vendor: for those wifiaps uses the vendor of
+a universal sibling BSSID it has seen or that you have named. The column is the first to go in a narrow terminal.
 
 ## Install
 
@@ -51,7 +56,7 @@ wifiaps --once          # scan once, print a table and exit
 | `g` | toggle the grouped view |
 | Enter / Space | expand or collapse a group |
 | `s` | sort by signal, name or channel |
-| `f` | filter on name, SSID or BSSID |
+| `f` | filter on name, SSID, BSSID or vendor |
 | `r` | rescan now |
 | `q` | quit |
 
