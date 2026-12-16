@@ -351,20 +351,34 @@ class Monitor:
 def is_sibling(a, b):
     """Same device, other BSSID. APs derive extra (virtual) BSSIDs from their base MAC by setting the
     locally-administered bit and often changing more bits of the first byte (74:.. -> 7a/7e/82:..),
-    and per band by changing one other byte (..:c7:.. -> ..:c8:..). So: the first byte may differ
-    freely if either MAC is locally administered, and at most one of the other five bytes may differ."""
-    if a == b:
-        return False
-    try:
-        x = [int(p, 16) for p in a.split(":")]
-        y = [int(p, 16) for p in b.split(":")]
-    except ValueError:
-        return False
-    if len(x) != 6 or len(y) != 6:
+    and per band by changing one other byte (..:c7:.. -> ..:c8:..). Some change the fourth byte per SSID
+    and step the last byte by one per band (62:..:16:a1:bd -> 62:..:26:a1:be). So: the first byte may differ
+    freely if either MAC is locally administered; of the other five bytes at most one may differ, or the
+    fourth and the last, with the last one apart."""
+    x, y = _mac_bytes(a), _mac_bytes(b)
+    if a == b or not x or not y:
         return False
     if x[0] != y[0] and not ((x[0] | y[0]) & 0x02):
         return False
-    return sum(1 for i in range(1, 6) if x[i] != y[i]) <= 1
+    diff = [i for i in range(1, 6) if x[i] != y[i]]
+    return len(diff) <= 1 or (diff == [3, 5] and abs(x[5] - y[5]) == 1)
+
+
+def is_close_sibling(a, b):
+    """A sibling whose last byte is equal or one apart. Neighbouring APs bought together often differ only
+    a few steps in the last byte, which is_sibling can't tell from a sibling; these closer ones are
+    pre-ticked in the "Same device?" picker, the others are offered unticked."""
+    if not is_sibling(a, b):
+        return False
+    return abs(_mac_bytes(a)[5] - _mac_bytes(b)[5]) <= 1
+
+
+def _mac_bytes(mac):
+    try:
+        x = [int(p, 16) for p in mac.split(":")]
+    except ValueError:
+        return None
+    return x if len(x) == 6 else None
 
 
 def level_color(sig):
@@ -715,8 +729,8 @@ class UI:
         self.scr.timeout(250)
         return result
 
-    def pick_siblings(self, name, cands):
-        ticks = [self.names.get(c["bssid"], name) == name for c in cands]
+    def pick_siblings(self, bssid, name, cands):
+        ticks = [c["bssid"] not in self.names and is_close_sibling(bssid, c["bssid"]) for c in cands]
         idx = 0
         self.scr.timeout(-1)
         result = []
@@ -804,7 +818,7 @@ class UI:
                      if is_sibling(obj["bssid"], a["bssid"]) and self.names.get(a["bssid"]) != new]
             cands.sort(key=lambda a: a["bssid"])
             if cands:
-                targets += self.pick_siblings(new, cands)
+                targets += self.pick_siblings(obj["bssid"], new, cands)
         for b in targets:
             self.names[b] = new
         if self.save():
